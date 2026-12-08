@@ -39,3 +39,6 @@ shi_rnd/docs/
 # etc
 sprite-gen/
 AI_Deploy/
+
+# Go / Wails
+*.syso
