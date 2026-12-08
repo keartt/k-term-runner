@@ -7,6 +7,7 @@ const { spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const ports = require('./ports');
+const logs = require('./logs');
 
 const IS_WIN = process.platform === 'win32';
 const IS_MAC = process.platform === 'darwin';
@@ -41,11 +42,46 @@ function send(channel, data) {
   if (win && !win.isDestroyed()) win.webContents.send(channel, data);
 }
 
-// 로그 한 덩어리를 파일에 덧붙이고 화면에도 보낸다
-// ponytail: 매 출력마다 동기 append. 초당 수만 줄 수준이면 WriteStream 으로 교체
+// 로그는 바로 쓰지 않고 모아 두었다가 100ms 마다 한 번에 파일에 쓰고 화면에 보낸다
+// (스프링이 로그를 쏟아내면 출력 조각이 초당 수천 개 → 조각마다 파일 쓰기 + IPC 를 하면 앱이 버벅임)
+const FLUSH_MS = 100;
+const pending = new Map(); // id → { file, text }
+let flushTimer = null;
+
 function writeLog(p, text) {
-  fs.appendFileSync(logFile(p), text);
-  send('log:data', { id: p.id, text });
+  const buf = pending.get(p.id);
+  if (buf) buf.text += text;
+  else pending.set(p.id, { file: logFile(p), text });
+  flushTimer ??= setTimeout(flushLogs, FLUSH_MS);
+}
+
+function flushLogs() {
+  clearTimeout(flushTimer);
+  flushTimer = null;
+  for (const [id, { file, text }] of pending) {
+    try {
+      fs.appendFileSync(file, text);
+    } catch {
+      // 로그 폴더가 지워진 경우 등: 화면에는 계속 보낸다
+    }
+    send('log:data', { id, text });
+  }
+  pending.clear();
+}
+
+// ===== 로그 정리 스케줄 =====
+// 1분마다 등록된 명령의 로그 파일 크기를 보고, 넘치면 백업으로 옮기고 오래된 백업은 지운다 (logs.js)
+const ROTATE_MS = 60 * 1000;
+function rotateLogs() {
+  flushLogs(); // 모아 둔 로그를 먼저 이전 파일에 쓴다
+  for (const p of readProcs()) {
+    try {
+      const moved = logs.rotate(logFile(p), { maxMB: p.logMaxMB, keepDays: p.logKeepDays });
+      if (moved) writeLog(p, `[k-term] ${new Date().toLocaleString()} 로그가 최대 크기를 넘어 정리함 → ${moved}\n`);
+    } catch (e) {
+      console.error('로그 정리 실패', logFile(p), e);
+    }
+  }
 }
 
 // 파일의 start 위치부터 end 위치까지 읽는다
@@ -136,13 +172,14 @@ function stop(id) {
 }
 
 // ===== 렌더러(화면)에서 호출하는 IPC =====
-ipcMain.handle('procs:list', () => {
+function readProcs() {
   try {
     return JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
   } catch {
     return []; // 처음 실행
   }
-});
+}
+ipcMain.handle('procs:list', readProcs);
 ipcMain.handle('procs:save', (_e, procs) => fs.writeFileSync(CONFIG_FILE, JSON.stringify(procs, null, 2)));
 ipcMain.handle('proc:running', () => [...children.keys()]);
 ipcMain.handle('proc:start', (_e, p) => start(p));
@@ -156,8 +193,14 @@ ipcMain.handle('proc:restart', (_e, p) => {
 
 // 앱을 다시 켰을 때 이전 로그를 보여주기 위해 파일 끝부분(2MB)을 읽는다
 // 로그 관련은 명령 정보(p)를 받는다 (로그 파일 경로가 명령마다 다를 수 있으므로)
-ipcMain.handle('log:read', (_e, p) => readTail(logFile(p)).toString('utf8'));
-ipcMain.handle('log:clear', (_e, p) => fs.existsSync(logFile(p)) && fs.writeFileSync(logFile(p), ''));
+ipcMain.handle('log:read', (_e, p) => {
+  flushLogs();
+  return readTail(logFile(p)).toString('utf8');
+});
+ipcMain.handle('log:clear', (_e, p) => {
+  pending.delete(p.id); // 아직 안 쓴 로그도 버린다
+  if (fs.existsSync(logFile(p))) fs.writeFileSync(logFile(p), '');
+});
 ipcMain.handle('log:remove', (_e, p) => fs.rmSync(logFile(p), { force: true }));
 // 전체 로그는 OS 기본 편집기로 연다 (화면에는 최근 일부만 들고 있으므로)
 ipcMain.handle('log:open', (_e, p) => shell.openPath(logFile(p)));
@@ -227,6 +270,8 @@ if (!app.requestSingleInstanceLock()) {
     if (IS_MAC && !app.isPackaged) app.dock.setIcon(path.join(__dirname, 'assets', 'icon.png'));
     createWindow();
     createTray();
+    rotateLogs(); // 앱을 켤 때 한 번, 그 뒤로 1분마다
+    setInterval(rotateLogs, ROTATE_MS);
     app.on('activate', () => win.show()); // mac: Dock 아이콘 클릭
   });
 
@@ -236,4 +281,5 @@ if (!app.requestSingleInstanceLock()) {
     quitting = true;
     for (const id of children.keys()) stop(id);
   });
+  app.on('will-quit', flushLogs); // 모아 둔 로그를 파일에 남기고 종료
 }

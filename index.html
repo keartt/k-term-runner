@@ -65,6 +65,13 @@
           <span class="row"><input name="logFile" placeholder="비우면 기본 위치 (앱 데이터 폴더/logs)" /><button type="button" id="pickLog">찾기</button></span>
         </label>
         <label>
+          로그 자동 정리 (1분마다 확인)
+          <span class="row">
+            <input name="logMaxMB" type="number" min="0" placeholder="50" title="이 크기를 넘으면 백업 파일(이름.log.날짜)로 옮기고 새로 쓴다. 0 = 제한 없음" />MB 넘으면 백업,
+            <input name="logKeepDays" type="number" min="0" placeholder="7" title="백업 파일 보관 일수. 0 = 백업 없이 비우기" />일 지난 백업 삭제
+          </span>
+        </label>
+        <label>
           출력 인코딩
           <select name="encoding">
             <option value="utf-8">UTF-8</option>

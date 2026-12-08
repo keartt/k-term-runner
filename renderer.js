@@ -1,6 +1,6 @@
 // 렌더러: 목록 / 버튼 / 로그 표시 / 검색 / 포트 화면 담당 (preload 의 window.runner 만 사용)
 //
-// 왼쪽 목록의 명령: { id, name, cmd, cwd, encoding, logFile }
+// 왼쪽 목록의 명령: { id, name, cmd, cwd, encoding, logFile, logMaxMB, logKeepDays }
 //   logFile 이 비어 있으면 앱 데이터 폴더/logs/<id>.log 에 쌓인다
 
 // 화면에 들고 있는 최대 줄 수. 넘치면 오래된 줄부터 버린다 (전체는 로그 파일에 있음)
@@ -41,13 +41,37 @@ async function loadLog(p) {
 // 로그창이 맨 아래에 붙어 있는지 (사용자가 위로 스크롤해서 보는 중이면 false)
 const atBottom = () => logEl.scrollTop + logEl.clientHeight >= logEl.scrollHeight - 5;
 
-// 현재 명령의 로그를 처음부터 다시 그린다 (탭 전환, 검색어 변경 시)
+// 로그창은 CHUNK 줄씩 <div> 블록으로 나눠 넣는다 (style.css 의 #log > div 참고)
+// <pre> 하나에 몇만 줄을 넣으면 한 줄 붙일 때마다 전체 레이아웃을 다시 계산해서 버벅인다
+const CHUNK = 500;
+let lastChunkLines = 0; // 마지막 블록에 들어 있는 줄 수
+
+function addLines(lines) {
+  let i = 0;
+  while (i < lines.length) {
+    let chunk = logEl.lastElementChild;
+    if (!chunk || lastChunkLines >= CHUNK) {
+      chunk = logEl.appendChild(document.createElement('div'));
+      lastChunkLines = 0;
+    }
+    const part = lines.slice(i, i + CHUNK - lastChunkLines);
+    // textContent(텍스트 노드)로 넣어야 로그 안의 <태그> 가 HTML 로 해석되지 않는다
+    chunk.append(part.join('\n') + '\n');
+    lastChunkLines += part.length;
+    i += part.length;
+  }
+}
+
+// 현재 명령의 로그를 처음부터 다시 그린다 (탭 전환, 검색어 변경, 오래된 줄 잘라낼 때)
 function renderLog() {
+  queued = [];
+  needFull = false;
   const log = logs.get(currentId);
   const all = log ? log.lines : [];
   const shown = query ? all.filter(matches) : all;
-  // textContent 로 넣어야 로그 안의 <태그> 가 HTML 로 해석되지 않는다
-  logEl.textContent = shown.length ? shown.join('\n') + '\n' : '';
+  logEl.replaceChildren();
+  lastChunkLines = 0;
+  addLines(shown);
   shownCount = shown.length;
   updateCount();
   logEl.scrollTop = logEl.scrollHeight;
@@ -64,10 +88,28 @@ function updateCount() {
 function appendLog(lines) {
   const stick = atBottom();
   const shown = query ? lines.filter(matches) : lines;
-  if (shown.length) logEl.append(shown.join('\n') + '\n');
+  if (shown.length) addLines(shown);
   shownCount += shown.length;
   updateCount();
   if (stick) logEl.scrollTop = logEl.scrollHeight;
+}
+
+// 들어온 줄은 모아 두었다가 화면 프레임마다 한 번만 그린다
+// (창이 숨겨져 있으면 프레임이 멈춰서 그리지 않고 모아만 둔다 → 다시 열 때 한 번에 그림)
+let queued = [];
+let needFull = false; // 오래된 줄이 잘려서 전체를 다시 그려야 함
+let frame = 0;
+function queueLines(added, trimmed) {
+  needFull ||= trimmed;
+  if (!needFull) queued = queued.concat(added);
+  if (queued.length > CHUNK * 10) needFull = true; // 너무 많이 밀렸으면 그냥 전체 다시 그리기
+  frame ||= requestAnimationFrame(() => {
+    frame = 0;
+    if (needFull) return renderLog();
+    const lines = queued;
+    queued = [];
+    appendLog(lines);
+  });
 }
 
 // 왼쪽 목록 + 버튼 활성/비활성 갱신
@@ -215,6 +257,8 @@ function openForm(p) {
   form.cmd.value = p?.cmd ?? '';
   form.cwd.value = p?.cwd ?? '';
   form.logFile.value = p?.logFile ?? '';
+  form.logMaxMB.value = p?.logMaxMB ?? '';
+  form.logKeepDays.value = p?.logKeepDays ?? '';
   form.encoding.value = p?.encoding ?? 'utf-8';
   $('form').showModal();
 }
@@ -240,6 +284,8 @@ $('form').addEventListener('close', async () => {
     cwd: form.cwd.value.trim(),
     logFile: form.logFile.value.trim(),
     encoding: form.encoding.value,
+    logMaxMB: form.logMaxMB.value, // 비우면 기본값 (logs.js: 50MB, 7일)
+    logKeepDays: form.logKeepDays.value,
   };
 
   let p;
@@ -270,7 +316,7 @@ async function init() {
   runner.onLog(({ id, text }) => {
     const { added, trimmed } = pushText(id, text);
     if (id !== currentId) return; // 안 보고 있는 명령은 저장만
-    trimmed ? renderLog() : appendLog(added);
+    queueLines(added, trimmed);
   });
   runner.onStatus(({ id, running: on }) => {
     on ? running.add(id) : running.delete(id);

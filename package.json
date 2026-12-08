@@ -6,7 +6,7 @@
   "main": "main.js",
   "scripts": {
     "start": "electron-forge start",
-    "test": "node --test ports.test.js",
+    "test": "node --test ports.test.js logs.test.js",
     "icons": "electron assets/make-icons.js",
     "package": "electron-forge package",
     "make:mac": "electron-forge make --platform=darwin",

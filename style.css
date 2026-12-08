@@ -90,6 +90,12 @@ main {
   white-space: pre-wrap;
   word-break: break-all;
 }
+/* 로그는 500줄씩 블록으로 나눠 넣는다: 새 줄이 와도 마지막 블록만 다시 계산하고,
+   화면 밖 블록은 그리지 않는다 (몇만 줄이어도 스크롤/추가가 가볍다) */
+#log > div {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 500lh;
+}
 
 /* 추가/수정 창 */
 dialog {
@@ -114,6 +120,9 @@ dialog label {
 }
 .row input {
   flex: 1;
+}
+.row input[type='number'] {
+  flex: 0 0 64px;
 }
 
 /* hidden 속성이 display:flex 같은 스타일에 덮이지 않게 */
