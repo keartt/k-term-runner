@@ -2,15 +2,15 @@
 // 출력(stdout/stderr)을 로그 파일에 쌓으면서 화면으로도 보낸다.
 // 그 밖에 포트 조회/종료를 담당한다.
 // 창을 닫아도 트레이에 남아서 프로세스는 계속 돌아간다 (nohup 대용).
+// 화면은 Gio(ui.go) 로 직접 그린다 (WebView2 / 브라우저 없이 exe 하나로 뜨게)
 package main
 
 import (
 	"context"
-	"embed"
+	_ "embed"
 	"encoding/json"
 	"fmt"
 	"io"
-	"io/fs"
 	"log"
 	"os"
 	"os/exec"
@@ -19,21 +19,13 @@ import (
 	"runtime"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
-	"github.com/wailsapp/wails/v3/pkg/application"
-	"github.com/wailsapp/wails/v3/pkg/events"
+	"gioui.org/app"
 	"golang.org/x/text/encoding/korean"
 	"golang.org/x/text/encoding/unicode"
 	"golang.org/x/text/transform"
 )
-
-//go:embed frontend
-var frontend embed.FS
-
-//go:embed assets/icon.png
-var iconPNG []byte
 
 //go:embed assets/tray.png
 var trayPNG []byte
@@ -86,13 +78,11 @@ type child struct {
 	stopping bool          // 중지를 한 번 눌렀는지 (두 번째는 강제 종료)
 }
 
-// App 화면(JS)에서 runner.xxx 로 부르는 메서드 모음
+// App 프로세스 / 로그 / 포트 기능 모음 (화면은 ui.go)
 type App struct {
-	app      *application.App
-	win      *application.WebviewWindow
+	ui       *UI
 	mu       sync.Mutex
 	children map[string]*child // 실행 중인 프로세스: id → child
-	quitting atomic.Bool       // 진짜 종료 중인지 (아니면 창 닫기 = 숨기기)
 
 	// 로그는 바로 쓰지 않고 모아 두었다가 100ms 마다 한 번에 파일에 쓰고 화면에 보낸다
 	// (스프링이 로그를 쏟아내면 출력 조각이 초당 수천 개 → 조각마다 파일 쓰기 + 화면 전송을 하면 버벅임)
@@ -110,6 +100,11 @@ func main() {
 	if err := os.MkdirAll(logDir, 0o755); err != nil {
 		log.Fatal(err)
 	}
+	// 두 번 실행하면 프로세스 관리가 꼬이므로 하나만 뜨게 한다 → 이미 떠 있으면 그 창을 보여 주고 끝
+	showCh, ok := singleInstance()
+	if !ok {
+		return
+	}
 	// mac 에서 Finder/Dock 으로 실행한 앱은 PATH 가 /usr/bin:/bin 정도뿐이라
 	// brew, docker, sdkman 으로 깐 java 등을 못 찾는다 → 로그인 쉘의 PATH 를 가져와서 쓴다
 	if runtime.GOOS == "darwin" {
@@ -117,63 +112,14 @@ func main() {
 	}
 
 	a := &App{children: map[string]*child{}, pending: map[string]*pendingLog{}}
+	a.ui = newUI(a)
 	a.rotateAll() // 앱을 켤 때 한 번 (어제 로그를 날짜 파일로 옮기기 등)
-	assets, _ := fs.Sub(frontend, "frontend")
-	a.app = application.New(application.Options{
-		Name:     "k-term-runner",
-		Icon:     iconPNG,
-		Services: []application.Service{application.NewService(a)},
-		Assets:   application.AssetOptions{Handler: application.AssetFileServerFS(assets)},
-		// 앱을 두 번 실행하면 프로세스 관리가 꼬이므로 하나만 뜨게 한다 → 기존 창을 보여준다
-		SingleInstance: &application.SingleInstanceOptions{
-			UniqueID:               "com.k-term-runner",
-			OnSecondInstanceLaunch: func(application.SecondInstanceData) { a.show() },
-		},
-		// 진짜 종료 (트레이 종료, mac Cmd+Q)
-		ShouldQuit: func() bool { a.quitting.Store(true); return true },
-		// 실행 중인 프로세스를 모두 중지 (앱 종료 = 프로세스 종료.
-		// 앱 없이도 계속 돌아야 하면 OS 서비스(launchd, NSSM)로)
-		OnShutdown: func() {
-			a.mu.Lock()
-			for _, c := range a.children {
-				killTree(c.cmd.Process.Pid, true)
-			}
-			a.mu.Unlock()
-			a.flush() // 모아 둔 로그를 파일에 남기고 종료
-		},
-	})
 
-	a.win = a.app.Window.NewWithOptions(application.WebviewWindowOptions{
-		Title:  "k-term-runner",
-		Width:  1200,
-		Height: 800,
-		URL:    "/",
-	})
-	// 창 닫기(X) = 숨기기. 프로세스는 계속 실행된다. 진짜 종료는 트레이 메뉴에서
-	a.win.RegisterHook(events.Common.WindowClosing, func(e *application.WindowEvent) {
-		if !a.quitting.Load() {
-			a.win.Hide()
-			e.Cancel()
+	go func() {
+		for range showCh {
+			a.ui.show()
 		}
-	})
-	// mac: Dock 아이콘 클릭
-	a.app.Event.OnApplicationEvent(events.Mac.ApplicationShouldHandleReopen, func(*application.ApplicationEvent) { a.show() })
-
-	tray := a.app.SystemTray.New()
-	tray.SetTooltip("k-term-runner")
-	menu := application.NewMenu()
-	menu.Add("열기").OnClick(func(*application.Context) { a.show() })
-	menu.AddSeparator()
-	menu.Add("종료 (실행 중인 프로세스도 모두 중지)").OnClick(func(*application.Context) { a.app.Quit() })
-	tray.SetMenu(menu)
-	if runtime.GOOS == "darwin" {
-		// 메뉴바: Template 이미지는 다크/라이트 모드에 맞춰 색이 자동으로 바뀐다
-		tray.SetTemplateIcon(trayMacPNG)
-	} else {
-		tray.SetIcon(trayPNG)
-		tray.OnClick(a.show) // Windows: 트레이 아이콘 왼쪽 클릭 (오른쪽 클릭은 메뉴)
-	}
-
+	}()
 	go func() {
 		flushT, rotateT := time.NewTicker(flushEvery), time.NewTicker(rotateEvery)
 		for {
@@ -186,15 +132,21 @@ func main() {
 		}
 	}()
 
-	if err := a.app.Run(); err != nil {
-		log.Fatal(err)
-	}
+	startTray(a)
+	a.ui.show()
+	app.Main() // 화면 이벤트 루프 (돌려주지 않는다. 종료는 quit)
 }
 
-func (a *App) show() {
-	a.win.Show()
-	a.win.Restore()
-	a.win.Focus()
+// quit 실행 중인 프로세스를 모두 중지하고 종료 (트레이 메뉴 "종료")
+// 앱 없이도 계속 돌아야 하면 OS 서비스(launchd, NSSM)로
+func (a *App) quit() {
+	a.mu.Lock()
+	for _, c := range a.children {
+		killTree(c.cmd.Process.Pid, true)
+	}
+	a.mu.Unlock()
+	a.flush() // 모아 둔 로그를 파일에 남기고 종료
+	os.Exit(0)
 }
 
 func loadLoginPath() {
@@ -242,7 +194,7 @@ func (a *App) Running() []string {
 // ===== 프로세스 =====
 
 func (a *App) emitStatus(id string, running bool) {
-	a.app.Event.Emit("proc:status", map[string]any{"id": id, "running": running})
+	a.ui.onStatus(id, running)
 }
 
 func (a *App) Start(p Proc) {
@@ -397,7 +349,7 @@ func (a *App) flush() {
 		if err != nil {
 			text += "[k-term] 로그 파일 쓰기 실패: " + err.Error() + "\n" // 화면에는 계속 보낸다
 		}
-		a.app.Event.Emit("log:data", map[string]string{"id": id, "text": text})
+		a.ui.onLog(id, text)
 	}
 }
 
@@ -487,7 +439,7 @@ func (a *App) OpenLog(p Proc, day string) error {
 	if len(files) == 0 {
 		return nil
 	}
-	return a.app.Browser.OpenFile(files[len(files)-1])
+	return openPath(files[len(files)-1])
 }
 
 // ===== 포트 =====
@@ -496,38 +448,6 @@ func (a *App) Ports() ([]Port, error) { return listPorts() }
 
 // KillPid 실패하면 에러 메시지, 성공하면 빈 문자열
 func (a *App) KillPid(pid int) string { return killPid(pid) }
-
-// ===== 대화상자 =====
-// mac 의 WebView(WKWebView) 는 JS confirm()/alert() 를 지원하지 않아서 OS 대화상자를 쓴다
-
-func (a *App) Confirm(msg string) bool {
-	ch := make(chan bool, 1)
-	d := a.app.Dialog.Question().SetTitle("k-term-runner").SetMessage(msg).AttachToWindow(a.win)
-	d.AddButton("확인").OnClick(func() { ch <- true })
-	d.SetCancelButton(d.AddButton("취소").OnClick(func() { ch <- false }))
-	d.Show()
-	return <-ch
-}
-
-func (a *App) Alert(msg string) {
-	a.app.Dialog.Warning().SetTitle("k-term-runner").SetMessage(msg).AttachToWindow(a.win).Show()
-}
-
-func (a *App) PickDir() string {
-	dir, _ := a.app.Dialog.OpenFile().CanChooseDirectories(true).CanChooseFiles(false).AttachToWindow(a.win).PromptForSingleSelection()
-	return dir
-}
-
-// PickLogFile 로그 파일 경로 + 파일 이름 고르기 (저장 창이라 없는 파일 이름도 새로 적을 수 있다)
-// 이미 있는 파일을 고르면 "대치할까요?" 를 묻지만, 실제로는 지우지 않고 뒤에 이어 쓴다
-func (a *App) PickLogFile(defaultPath string) string {
-	d := a.app.Dialog.SaveFile().SetFilename(filepath.Base(defaultPath)).AddFilter("로그", "*.log;*.txt").AttachToWindow(a.win)
-	if dir := filepath.Dir(defaultPath); dir != "." {
-		d.SetDirectory(dir)
-	}
-	file, _ := d.PromptForSingleSelection()
-	return file
-}
 
 func now() string { return time.Now().Format("2006-01-02 15:04:05") }
 

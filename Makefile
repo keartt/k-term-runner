@@ -1,5 +1,5 @@
 # 빌드 명령 모음 (make 는 mac 기본 포함)
-# go install github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0  ← exe 아이콘 리소스(syso) 생성에 필요
+# go install github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0  ← exe 아이콘 리소스(syso) 생성 도구로만 사용 (앱은 Wails 를 쓰지 않음)
 WAILS3 ?= $(shell go env GOPATH)/bin/wails3
 
 .PHONY: dev test win mac

@@ -165,3 +165,15 @@ func TestDayFilesAndSearch(t *testing.T) {
 		t.Fatalf("search: %v %d", lines, total)
 	}
 }
+
+func TestColAt(t *testing.T) {
+	// 두 화면 줄: "ab" / "c"
+	bs := []gbox{{0, 1, 0, 10, 0, 20}, {1, 1, 10, 20, 0, 20}, {2, 1, 0, 10, 20, 40}}
+	for _, c := range []struct{ x, y, want int }{
+		{-5, 5, 0}, {4, 5, 0}, {6, 5, 1}, {16, 5, 2}, {99, 5, 2}, {6, 25, 3}, {0, 25, 2}, {0, 99, 3},
+	} {
+		if got := colAt(bs, c.x, c.y); got != c.want {
+			t.Errorf("colAt(%d,%d) = %d, want %d", c.x, c.y, got, c.want)
+		}
+	}
+}
